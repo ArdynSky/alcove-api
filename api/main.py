@@ -1500,6 +1500,32 @@ def pulse_archive_answers_for_question(question: str, pool: str | None = None, l
     return result.get("entries") or []
 
 
+def member_pulse_archive_red_question_visible(entry: dict, answers: list[dict] | None = None) -> bool:
+    """Hide Red Pulse from the member Archive until that day's heat target is reached.
+
+    Admin approve still writes red into the archive store early; the member feed
+    must not spoil the question text before community unlock.
+    """
+    pool = (entry.get("pool") or "green").strip().lower()
+    if pool != "red":
+        return True
+    day = str(entry.get("active_from_day_key") or entry.get("day_key") or "").strip()
+    if not day:
+        return False
+    today = pulse_day_key()
+    if day > today:
+        return False
+    if pulse_heat_unlocked(day):
+        return True
+    answer_count = entry.get("answers_count")
+    if answer_count is None:
+        answer_count = len(answers or [])
+    try:
+        return int(answer_count or 0) > 0
+    except (TypeError, ValueError):
+        return bool(answers)
+
+
 def build_member_pulse_archive_payload(
     *,
     viewer: dict,
@@ -1543,6 +1569,8 @@ def build_member_pulse_archive_payload(
         questions = []
         for entry in question_result.get("entries") or []:
             answers = pulse_archive_answers_for_question(entry.get("question") or "", entry.get("pool"))
+            if not member_pulse_archive_red_question_visible(entry, answers):
+                continue
             if q:
                 needle = (q or "").strip().lower()
                 answers = [
@@ -1583,6 +1611,7 @@ def build_member_pulse_archive_payload(
         payload["answers"] = [
             sanitize_member_pulse_answer(entry, viewer)
             for entry in (answer_result.get("entries") or [])
+            if member_pulse_archive_red_question_visible(entry, [entry])
         ]
         payload["answers_total"] = answer_result.get("total", 0)
         payload["answers_page"] = answer_result.get("page", 1)
