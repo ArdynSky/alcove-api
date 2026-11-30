@@ -204,11 +204,14 @@ FOX_TEMPLATE_EDITORS = [
     {
         "id": "join_verification",
         "title": "Join verification banner",
-        "description": "Group banner when someone joins or requests access. Use {display_name} and {verify_link} where noted.",
+        "description": (
+            "Group banner for direct joins (not join requests — requesters cannot see "
+            "the welcome topic until approved). Use {display_name} and {verify_link} where noted."
+        ),
         "fields": [
             {"key": "enabled", "type": "bool", "label": "Enabled"},
             {"key": "banner", "type": "banner", "label": "Banner image"},
-            {"key": "request_text", "type": "textarea", "label": "Join request text"},
+            {"key": "request_text", "type": "textarea", "label": "Join request text (unused — join requests no longer post to the group)"},
             {"key": "direct_join_text", "type": "textarea", "label": "Direct join text"},
             {"key": "dm_failed_text", "type": "textarea", "label": "DM failed fallback ({verify_link})"},
         ],
@@ -412,7 +415,7 @@ FOX_MESSAGE_CATALOG = [
         "controllable": True,
         "target": "main_group",
         "topic_label": "Welcome topic",
-        "schedule_label": "When someone joins unverified",
+        "schedule_label": "Direct joins only (join requests no longer post here)",
         "default_banner": "assets/fox_verify.png",
         "content_source": "Editable below (Event templates)",
     },
