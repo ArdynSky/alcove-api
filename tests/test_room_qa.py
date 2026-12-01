@@ -139,6 +139,18 @@ class RoomQATests(unittest.TestCase):
         self.assertEqual(main.room_qa_archive, [])
         self.assertIsNone(main.room_qa_overlay_id)
 
+    def test_room_qa_clear_requires_admin_secret(self):
+        open_client = TestClient(main.app)
+        main.room_qa_items.append({
+            "id": 99,
+            "question": "Should stay without auth",
+            "status": "active",
+        })
+        refused = open_client.post("/api/room-qa/clear")
+        self.assertEqual(refused.status_code, 403)
+        self.assertEqual(len(main.room_qa_items), 1)
+        main.room_qa_items.clear()
+
     def test_discussion_start_clears_previous_inbox(self):
         self._start_discussion()
         self.client.post(

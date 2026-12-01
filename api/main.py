@@ -10533,7 +10533,13 @@ def clear_room_qa_inbox() -> None:
 
 
 @app.post("/api/room-qa/clear")
-def clear_room_qa():
+def clear_room_qa(
+    admin_secret: str = "",
+    x_alcove_admin: str | None = Header(default=None, alias="X-Alcove-Admin"),
+    x_bot_sync_secret: str | None = Header(default=None, alias="X-Bot-Sync-Secret"),
+):
+    # Host-only wipe — MemberAccessMiddleware does not cover /room-qa/* subpaths.
+    verify_admin_secret(admin_secret or x_alcove_admin or x_bot_sync_secret)
     clear_room_qa_inbox()
     persist_live_room()
     return {"status": "ok", "room_qa_items": [], "room_qa_archive": [], "overlay": None}
