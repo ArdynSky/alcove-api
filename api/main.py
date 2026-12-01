@@ -10524,6 +10524,21 @@ def archive_active_poll() -> None:
     active_poll = None
 
 
+def clear_room_qa_inbox() -> None:
+    """Drop live discussion inbox + OBS pin so a rehearsal reset starts clean."""
+    global room_qa_items, room_qa_archive, room_qa_overlay_id
+    room_qa_items.clear()
+    room_qa_archive.clear()
+    room_qa_overlay_id = None
+
+
+@app.post("/api/room-qa/clear")
+def clear_room_qa():
+    clear_room_qa_inbox()
+    persist_live_room()
+    return {"status": "ok", "room_qa_items": [], "room_qa_archive": [], "overlay": None}
+
+
 @app.post("/api/room-discussion/start")
 def start_room_discussion(payload: RoomDiscussionStart):
     title = (payload.title or "").strip()
@@ -10532,6 +10547,10 @@ def start_room_discussion(payload: RoomDiscussionStart):
     duration = int(payload.duration_minutes)
     if duration not in ROOM_DISCUSSION_DURATIONS:
         return {"status": "error", "message": "Duration must be 5, 10, 20, 30, 45, or 60 minutes."}
+    # Fresh discussion gets a fresh inbox — leftover rehearsal QA was drowning
+    # new dummy questions/comments after agenda Reset.
+    archive_active_poll()
+    clear_room_qa_inbox()
     started = datetime.datetime.utcnow()
     ends = started + datetime.timedelta(minutes=duration)
     discussion_id = f"disc_{uuid.uuid4().hex[:12]}"
