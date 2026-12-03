@@ -119,6 +119,49 @@ class RoomQATests(unittest.TestCase):
         self.assertEqual(refused.json()["status"], "error")
         self.assertIn("Comments", refused.json()["message"])
 
+    def test_room_qa_clear_empties_inbox_and_overlay(self):
+        self._start_discussion()
+        created = self.client.post(
+            "/api/room-qa",
+            json={"display_name": "Member", "question": "Leftover from last run?"},
+        )
+        self.assertEqual(created.status_code, 200)
+        item_id = created.json()["item"]["id"]
+        pinned = self.client.post("/api/room-qa/overlay", json={"item_id": item_id})
+        self.assertEqual(pinned.json()["status"], "ok")
+        self.assertTrue(main.room_qa_items)
+        self.assertIsNotNone(main.room_qa_overlay_id)
+
+        cleared = self.client.post("/api/room-qa/clear")
+        self.assertEqual(cleared.status_code, 200)
+        self.assertEqual(cleared.json()["status"], "ok")
+        self.assertEqual(main.room_qa_items, [])
+        self.assertEqual(main.room_qa_archive, [])
+        self.assertIsNone(main.room_qa_overlay_id)
+
+    def test_room_qa_clear_requires_admin_secret(self):
+        open_client = TestClient(main.app)
+        main.room_qa_items.append({
+            "id": 99,
+            "question": "Should stay without auth",
+            "status": "active",
+        })
+        refused = open_client.post("/api/room-qa/clear")
+        self.assertEqual(refused.status_code, 403)
+        self.assertEqual(len(main.room_qa_items), 1)
+        main.room_qa_items.clear()
+
+    def test_discussion_start_clears_previous_inbox(self):
+        self._start_discussion()
+        self.client.post(
+            "/api/room-qa",
+            json={"display_name": "Old", "question": "From the previous discussion"},
+        )
+        self.assertEqual(len(main.room_qa_items), 1)
+        self._start_discussion()
+        self.assertEqual(main.room_qa_items, [])
+        self.assertIsNone(main.room_qa_overlay_id)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -125,6 +125,8 @@ class Client:
         self._drawing_submitted: set[str] = set()
         self._poll_voted: set[str] = set()
         self._agenda_id = ""
+        self._progress_key = ""
+        self._had_progress = False
 
     def request(self, method: str, path: str, *, body=None, headers=None):
         url = self.api + path
@@ -196,9 +198,19 @@ def tick(client: Client) -> None:
         log("Waiting for a rehearsal agenda…")
         return
     agenda_id = str(agenda.get("id") or "")
+    completed = [str(x) for x in (agenda.get("completed_item_ids") or []) if str(x).strip()]
+    current = str(agenda.get("current_item_id") or "").strip()
+    progress_key = f"{agenda_id}:{current}:{'|'.join(completed)}"
+    fresh_progress = not current and not completed
+    # Same agenda after Host Control Reset must re-arm joins/votes/thoughts —
+    # agenda_id alone does not change when the host resets progress.
+    rearm = False
     if agenda_id and agenda_id != client._agenda_id:
-        # New rehearsal run — clear session-scoped caches so dummies rejoin.
+        rearm = True
         client._agenda_id = agenda_id
+    elif progress_key != client._progress_key and fresh_progress and client._had_progress:
+        rearm = True
+    if rearm:
         client._debate_session = ""
         client._thoughts_session = ""
         client._drawing_session = ""
@@ -208,6 +220,8 @@ def tick(client: Client) -> None:
         client._seen_qa_ids.clear()
         client._poll_voted.clear()
         log(f"Rehearsal agenda active ({agenda_id[:8]}…) — dummy audience armed")
+    client._progress_key = progress_key
+    client._had_progress = bool(current or completed)
 
     _debate(client)
     _question_game(client)
