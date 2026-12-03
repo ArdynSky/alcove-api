@@ -44,6 +44,7 @@ class HomepageSettingsTests(unittest.TestCase):
         self.assertEqual(settings["logo_url"], "")
         self.assertEqual(settings["bottom_banner_url"], "")
         self.assertEqual(settings["bottom_banner_urls"], [])
+        self.assertEqual(settings["splash_video_urls"], [])
         self.assertEqual(settings["idle_holding_video_url"], "")
         self.assertEqual(settings["tiles"]["live_room"]["cta"], "LET'S GO!")
         self.assertEqual(settings["tiles"]["live_room"]["preview_opacity"], 50)
@@ -62,6 +63,11 @@ class HomepageSettingsTests(unittest.TestCase):
                 "https://example.com/bottom-banner-3.png",
             ],
             "idle_holding_video_url": "https://example.com/idle-lobby.mp4",
+            "splash_video_urls": [
+                "https://example.com/splash-1.mp4",
+                "https://example.com/splash-2.mp4",
+            ],
+            "splash_video_url_3": "https://example.com/splash-3.mp4",
             "tiles": {
                 "live_room": {
                     "preview_video_url": "https://example.com/live.mp4",
@@ -106,12 +112,49 @@ class HomepageSettingsTests(unittest.TestCase):
             ],
         )
         self.assertEqual(loaded["idle_holding_video_url"], "https://example.com/idle-lobby.mp4")
+        self.assertEqual(
+            loaded["splash_video_urls"],
+            [
+                "https://example.com/splash-1.mp4",
+                "https://example.com/splash-2.mp4",
+                "https://example.com/splash-3.mp4",
+            ],
+        )
         self.assertEqual(loaded["tiles"]["connect"]["cta"], "ENTER")
         self.assertEqual(loaded["tiles"]["live_room"]["info_description"], "Custom live room copy.")
         self.assertEqual(loaded["tiles"]["live_room"]["preview_opacity"], 75)
         self.assertEqual(loaded["tiles"]["profile"]["preview_opacity"], 25)
         self.assertEqual(loaded["tiles"]["connect"]["preview_opacity"], 50)
         self.assertEqual(loaded["tiles"]["archive"]["preview_opacity"], 50)
+
+    def test_idle_lobby_save_keeps_splash_videos(self):
+        seed = self.client.post(
+            "/api/homepage-settings",
+            json={
+                "admin_secret": "test-admin-secret",
+                "splash_video_urls": [
+                    "https://example.com/a.mp4",
+                    "https://example.com/b.mp4",
+                ],
+                "tiles": {},
+            },
+        )
+        self.assertEqual(seed.status_code, 200, seed.text)
+        follow = self.client.post(
+            "/api/homepage-settings",
+            json={
+                "admin_secret": "test-admin-secret",
+                "bottom_banner_url": "https://example.com/one.png",
+                "idle_holding_video_url": "https://example.com/idle.mp4",
+                "tiles": {},
+            },
+        )
+        self.assertEqual(follow.status_code, 200, follow.text)
+        loaded = follow.json()["settings"]
+        self.assertEqual(
+            loaded["splash_video_urls"],
+            ["https://example.com/a.mp4", "https://example.com/b.mp4"],
+        )
 
     def test_idle_lobby_save_keeps_extra_bottom_banners(self):
         seed = self.client.post(

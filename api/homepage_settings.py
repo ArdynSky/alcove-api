@@ -167,6 +167,8 @@ def default_homepage_settings() -> dict:
         # Up to three bottom overlays. Image 1 is also mirrored in bottom_banner_url
         # so older clients keep working.
         "bottom_banner_urls": [],
+        # App launch splash clips (index.html). One is chosen at random on open.
+        "splash_video_urls": [],
         # Default lobby loop on live-holding when no VC / no per-agenda holding video.
         "idle_holding_video_url": "",
         "tiles": {key: _default_tile(key) for key in TILE_KEYS},
@@ -207,6 +209,45 @@ def _normalize_bottom_banner_urls(raw: Any) -> list[str]:
     return urls[:3]
 
 
+def _normalize_splash_video_urls(raw: Any) -> list[str]:
+    """Up to four launch clips. Dedupes while preserving slot order."""
+    urls: list[str] = []
+    if isinstance(raw, dict):
+        candidates = (
+            raw.get("splash_video_urls")
+            or raw.get("splashVideoUrls")
+            or raw.get("launch_video_urls")
+            or raw.get("launchVideoUrls")
+            or []
+        )
+        if isinstance(candidates, list):
+            for item in candidates:
+                cleaned = _clean_url(item)
+                if cleaned and cleaned not in urls:
+                    urls.append(cleaned)
+        for key in (
+            "splash_video_url",
+            "splashVideoUrl",
+            "splash_video_url_2",
+            "splashVideoUrl2",
+            "splash_video_url_3",
+            "splashVideoUrl3",
+            "splash_video_url_4",
+            "splashVideoUrl4",
+            "launch_video_url",
+            "launchVideoUrl",
+        ):
+            cleaned = _clean_url(raw.get(key))
+            if cleaned and cleaned not in urls:
+                urls.append(cleaned)
+    elif isinstance(raw, list):
+        for item in raw:
+            cleaned = _clean_url(item)
+            if cleaned and cleaned not in urls:
+                urls.append(cleaned)
+    return urls[:4]
+
+
 def _normalize_tile(key: str, raw: Any) -> dict:
     base = _default_tile(key)
     if not isinstance(raw, dict):
@@ -240,6 +281,7 @@ def normalize_homepage_settings(raw: Any) -> dict:
         return base
     tiles_raw = raw.get("tiles") if isinstance(raw.get("tiles"), dict) else {}
     bottom_banner_urls = _normalize_bottom_banner_urls(raw)
+    splash_video_urls = _normalize_splash_video_urls(raw)
     return {
         "background_video_url": _clean_url(
             raw.get("background_video_url")
@@ -256,6 +298,7 @@ def normalize_homepage_settings(raw: Any) -> dict:
         "logo_url": _clean_url(raw.get("logo_url") or raw.get("logoUrl") or ""),
         "bottom_banner_url": bottom_banner_urls[0] if bottom_banner_urls else "",
         "bottom_banner_urls": bottom_banner_urls,
+        "splash_video_urls": splash_video_urls,
         "idle_holding_video_url": _clean_url(
             raw.get("idle_holding_video_url")
             or raw.get("idleHoldingVideoUrl")
@@ -468,6 +511,11 @@ class HomepageSettingsUpdate(BaseModel):
     logo_url: Optional[str] = ""
     bottom_banner_url: Optional[str] = ""
     bottom_banner_urls: Optional[list[str]] = None
+    splash_video_urls: Optional[list[str]] = None
+    splash_video_url: Optional[str] = None
+    splash_video_url_2: Optional[str] = None
+    splash_video_url_3: Optional[str] = None
+    splash_video_url_4: Optional[str] = None
     idle_holding_video_url: Optional[str] = ""
     tiles: dict[str, HomepageTileUpdate] = Field(default_factory=dict)
 
@@ -513,12 +561,33 @@ def update_homepage_settings(payload: HomepageSettingsUpdate):
         elif preserved:
             preserved = preserved[1:]
         bottom_payload = {"bottom_banner_urls": preserved}
+
+    splash_fields = {
+        "splash_video_urls",
+        "splash_video_url",
+        "splash_video_url_2",
+        "splash_video_url_3",
+        "splash_video_url_4",
+    }
+    if splash_fields & set(payload.model_fields_set):
+        splash_payload = {
+            "splash_video_urls": payload.splash_video_urls,
+            "splash_video_url": payload.splash_video_url,
+            "splash_video_url_2": payload.splash_video_url_2,
+            "splash_video_url_3": payload.splash_video_url_3,
+            "splash_video_url_4": payload.splash_video_url_4,
+        }
+    else:
+        # Host Control idle-lobby save omits splash clips — keep the configured set.
+        splash_payload = {"splash_video_urls": list(current.get("splash_video_urls") or [])}
+
     settings = save_homepage_settings(
         {
             "background_video_url": payload.background_video_url or "",
             "fallback_image_url": payload.fallback_image_url or "",
             "logo_url": payload.logo_url or "",
             **bottom_payload,
+            **splash_payload,
             "idle_holding_video_url": payload.idle_holding_video_url or "",
             "tiles": tiles,
         }
