@@ -31,6 +31,12 @@ class AdminUnlockTests(unittest.TestCase):
         self.assertEqual(ok.status_code, 200)
         self.assertTrue(ok.json().get("ok"))
 
+    def test_unlock_accepts_secret_with_paste_noise(self):
+        noisy = f"\ufeff{ADMIN_SECRET}\u200b\n"
+        ok = self.client.post("/api/admin/unlock", json={"admin_secret": noisy})
+        self.assertEqual(ok.status_code, 200)
+        self.assertTrue(ok.json().get("ok"))
+
 
 if __name__ == "__main__":
     unittest.main()
