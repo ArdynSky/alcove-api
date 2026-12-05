@@ -4054,10 +4054,22 @@ def pulse_unlock_label(now: datetime.datetime | None = None, interval_hours: int
     return unlock_at.astimezone(UK_TZ).strftime("%H:%M")
 
 
+def _normalize_bot_sync_secret(value: str | None) -> str:
+    """Trim paste/env noise so Feature Admin unlock matches F.O.X bot sync."""
+    if value is None:
+        return ""
+    text = str(value).replace("\ufeff", "")
+    for ch in ("\u200b", "\u200c", "\u200d", "\u2060"):
+        text = text.replace(ch, "")
+    return text.strip()
+
+
 def verify_bot_sync_secret(x_bot_sync_secret: str | None):
-    if not BOT_SYNC_SECRET:
+    expected = _normalize_bot_sync_secret(BOT_SYNC_SECRET)
+    provided = _normalize_bot_sync_secret(x_bot_sync_secret)
+    if not expected:
         raise HTTPException(status_code=503, detail="Bot sync secret is not configured")
-    if x_bot_sync_secret != BOT_SYNC_SECRET:
+    if not provided or not hmac.compare_digest(provided, expected):
         raise HTTPException(status_code=403, detail="Invalid bot sync secret")
 
 
