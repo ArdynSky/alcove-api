@@ -172,6 +172,31 @@ class PulseArchiveRedGateTests(unittest.TestCase):
             "pool": "green",
         }))
 
+    def test_scheduling_reserved_question_refreshes_archive_live_day(self):
+        entry = main.create_admin_pulse_question(
+            "What reserved green question should appear after scheduling?",
+            pool="green",
+            schedule_mode="reserve",
+            source="test",
+            display_name="Admin",
+        )
+        suggestion_id = int(entry["id"])
+        self.assertFalse(bool((entry.get("active_from_day_key") or "").strip()))
+        # Reserved rows are archived with a null live day and must stay hidden.
+        questions = self._payload().get("questions") or []
+        self.assertFalse(any(q.get("suggestion_id") == suggestion_id for q in questions))
+
+        result = main.bot_schedule_reserved_pulse_question(
+            suggestion_id,
+            {"active_from_day_key": main.pulse_day_key()},
+            x_bot_sync_secret="test-admin-secret",
+        )
+        self.assertEqual(result.get("status"), "ok")
+        questions = self._payload().get("questions") or []
+        match = [q for q in questions if q.get("suggestion_id") == suggestion_id]
+        self.assertEqual(len(match), 1)
+        self.assertEqual(match[0].get("active_from_day_key"), main.pulse_day_key())
+
 
 if __name__ == "__main__":
     unittest.main()

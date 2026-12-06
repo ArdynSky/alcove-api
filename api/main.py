@@ -12717,6 +12717,8 @@ def bot_schedule_reserved_pulse_question(
     if payload.get("reviewed_by") is not None:
         entry["reviewed_by"] = payload.get("reviewed_by")
     entry["reviewed_at"] = payload.get("reviewed_at") or now_iso()
+    # Keep the archive row in sync so member Archive can admit it once live.
+    archive_pulse_question_from_suggestion(entry)
     save_runtime_state()
     return {"status": "ok", "entry": pulse_question_suggestion_admin_payload(entry)}
 
@@ -12878,6 +12880,8 @@ def bot_update_pulse_question_suggestion(suggestion_id: int, payload: dict | Non
     elif entry.get("status") == "approved" and not entry.get("active_from_day_key"):
         apply_pulse_suggestion_schedule(entry, entry.get("schedule_mode"), approve=True)
         queue_pulse_question_review_notification(entry, "question_approved")
+    if (entry.get("status") or "").strip().lower() in {"approved", "reserved"}:
+        archive_pulse_question_from_suggestion(entry)
     save_runtime_state()
     return {"status": "ok", "entry": entry}
 
