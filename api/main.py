@@ -917,6 +917,47 @@ def archive_pulse_question_from_suggestion(entry: dict) -> None:
         conn.commit()
 
 
+def remove_archived_pulse_question(suggestion_id: int | None) -> None:
+    if suggestion_id is None:
+        return
+    ensure_pulse_archive_store()
+    with closing(sqlite3.connect(STATE_DB_PATH)) as conn, conn:
+        conn.execute(
+            "DELETE FROM pulse_archive_questions WHERE suggestion_id = ?",
+            (int(suggestion_id),),
+        )
+        conn.commit()
+
+
+def auto_approve_pulse_question_for_tomorrow(entry: dict, *, reviewed_by: str = "auto") -> dict:
+    """Member submissions go live on the next UK day unless Feature Admin unapproves."""
+    apply_pulse_suggestion_schedule(entry, "tomorrow", approve=True)
+    ensure_single_red_slot(entry)
+    entry["reviewed_at"] = now_iso()
+    entry["reviewed_by"] = reviewed_by
+    entry["needs_admin_notify"] = False
+    entry["review_message_sent"] = True
+    entry["resubmit_allowed"] = False
+    entry.pop("progression_revoked_at", None)
+    entry.pop("unapproved_at", None)
+    entry.pop("unapproved_by", None)
+    archive_pulse_question_from_suggestion(entry)
+    queue_pulse_question_review_notification(entry, "question_approved")
+    return entry
+
+
+def revoke_pulse_question_approval_progress(entry: dict) -> dict:
+    user_id = entry.get("user_id")
+    suggestion_id = entry.get("id")
+    if user_id is None or suggestion_id is None:
+        return {"revoked": False, "amount": 0, "event_ids": []}
+    from . import member_progress
+    return member_progress.revoke_claim_events(
+        str(user_id),
+        f"pulse-approved:{int(suggestion_id)}",
+    )
+
+
 def archive_completed_pulse_entry(entry: dict) -> None:
     if not entry or entry.get("status") != "completed":
         return
@@ -3522,26 +3563,22 @@ def resubmit_rejected_pulse_question(user_id: int | None, username: str | None, 
         return {"status": "error", "message": "Please add a little more detail before sending your new Pulse question."}
     entry["question"] = cleaned
     entry["edited_question"] = None
-    entry["status"] = "pending_review"
     entry["rejection_reason"] = None
     entry["resubmit_allowed"] = False
     entry["resubmitted_at"] = now_iso()
-    entry["reviewed_at"] = None
-    entry["reviewed_by"] = None
-    entry["needs_admin_notify"] = True
-    entry["review_message_sent"] = False
     pulse_consume_rejection_replacement(user_id, username, keep_entry_id=entry.get("id"))
+    auto_approve_pulse_question_for_tomorrow(entry, reviewed_by="auto_resubmit")
     submitter = entry.get("display_name") or entry.get("username") or entry.get("user_id")
     pulse_admin_notify(
         "\n".join([
-            "<b>Pulse question resubmitted after rejection</b>",
+            "<b>Pulse question resubmitted — auto-approved for tomorrow</b>",
             f"ID: <code>{entry['id']}</code>",
             f"Pool: <b>{escape((entry.get('pool') or 'green').title())}</b>",
             f"From: <b>{escape(str(submitter))}</b>",
             "",
             f"<code>{escape(cleaned)}</code>",
             "",
-            "Review in Feature Admin.",
+            "Queued for tomorrow. Unapprove in Feature Admin if needed.",
         ]),
         PULSE_QUESTIONS_TOPIC_ID,
     )
@@ -3549,8 +3586,8 @@ def resubmit_rejected_pulse_question(user_id: int | None, username: str | None, 
     return {
         "status": "ok",
         "message": (
-            "Thanks — your new Pulse question has been sent to @Ardyn_Sky for review. "
-            "That uses today's one replacement attempt."
+            "Thanks — your replacement Pulse is lined up for tomorrow. "
+            "That uses today's one amendment."
         ),
         "entry": entry,
     }
@@ -3980,6 +4017,7 @@ def pulse_owned_suggestion_payload(identity, suggestion, checkpoint=False):
         "reviewed_at": suggestion.get("reviewed_at"),
         "rejection_reason": (suggestion.get("rejection_reason") or "").strip() or None,
         "resubmit_allowed": bool(suggestion.get("resubmit_allowed")),
+        "unapproved_at": suggestion.get("unapproved_at"),
         "answers_count": len(answers),
         "answers": answers,
     }
@@ -3999,7 +4037,7 @@ def pulse_my_pulses_payload(identity):
 
         if status in {"pending_review", "reserved"}:
             today_rows.append(row)
-        elif status == "rejected":
+        elif status in {"rejected", "unapproved"}:
             if submitted_day == today_key or reviewed_day == today_key:
                 today_rows.append(row)
             else:
@@ -4846,6 +4884,31 @@ def apply_admin_pulse_question_action(
         entry["status"] = "pending_review"
         entry["needs_admin_notify"] = True
         entry["review_message_sent"] = False
+        entry["active_from_day_key"] = None
+        return
+    if action == "unapprove":
+        current_status = (entry.get("status") or "").strip().lower()
+        if current_status not in {"approved", "reserved"}:
+            raise HTTPException(
+                status_code=400,
+                detail="Only approved or reserved Pulse questions can be unapproved.",
+            )
+        entry["status"] = "unapproved"
+        entry["schedule_mode"] = "tomorrow"
+        entry["active_from_day_key"] = None
+        entry["unapproved_at"] = now_iso()
+        entry["unapproved_by"] = "feature_admin"
+        entry["progression_revoked_at"] = now_iso()
+        entry["reviewed_at"] = now_iso()
+        entry["needs_admin_notify"] = False
+        entry["resubmit_allowed"] = False
+        cancel_pending_pulse_question_review_notifications(
+            int(entry.get("id") or 0),
+            kinds={"question_approved"},
+            reason="unapproved_by_admin",
+        )
+        remove_archived_pulse_question(entry.get("id"))
+        revoke_pulse_question_approval_progress(entry)
         return
     if action == "reject":
         reason = (rejection_reason or "").strip()
@@ -4858,19 +4921,30 @@ def apply_admin_pulse_question_action(
         if current_status == "rejected" and (entry.get("rejection_reason") or "").strip() == reason:
             # Idempotent re-click — do not queue another conflicting DM.
             return
+        was_approved = current_status in {"approved", "reserved"}
         entry["status"] = "rejected"
         entry["rejection_reason"] = reason
+        entry["active_from_day_key"] = None
         entry["resubmit_allowed"] = not pulse_rejection_replacement_used_today(
             entry.get("user_id"),
             entry.get("username"),
         )
         entry["reviewed_at"] = now_iso()
+        if was_approved:
+            entry["progression_revoked_at"] = now_iso()
+            remove_archived_pulse_question(entry.get("id"))
+            revoke_pulse_question_approval_progress(entry)
         queue_pulse_question_review_notification(entry, "question_rejected", rejection_reason=reason)
         return
     if action == "delete":
         # Silent remove — no rejection form, no F.O.X DM, hidden from member app.
         # Clear every pending/reserved twin that reused this id so Feature Admin
         # does not keep showing a "deleted" card that never left the queue.
+        current_status = (entry.get("status") or "").strip().lower()
+        if current_status in {"approved", "reserved"}:
+            entry["progression_revoked_at"] = now_iso()
+            revoke_pulse_question_approval_progress(entry)
+            remove_archived_pulse_question(entry.get("id"))
         deleted_rows = soft_delete_pulse_question_queue_rows(int(entry.get("id") or 0))
         if not deleted_rows:
             soft_delete_pulse_question_suggestion(entry)
@@ -4893,6 +4967,9 @@ def apply_admin_pulse_question_action(
         entry["reviewed_at"] = now_iso()
         entry["needs_admin_notify"] = False
         entry["resubmit_allowed"] = False
+        entry.pop("progression_revoked_at", None)
+        entry.pop("unapproved_at", None)
+        entry.pop("unapproved_by", None)
         archive_pulse_question_from_suggestion(entry)
         if entry.get("status") == "approved":
             queue_pulse_question_review_notification(entry, "question_approved")
@@ -11948,15 +12025,13 @@ def submit_pulse_question_suggestion(payload: PulseQuestionSuggestion):
         entry = result.get("entry") or {}
         entry["pool"] = pool
         entry["category"] = category
-        if schedule_mode:
-            entry["schedule_mode"] = schedule_mode
         save_runtime_state()
         submissions_today = pulse_question_submissions_today_count(user_id, username)
         can_submit_another = pulse_can_submit_another_question(user_id, username)
         return {
             "status": "ok",
-            "message": (
-                "Thanks — your replacement Pulse question is with @Ardyn_Sky for review. "
+            "message": result.get("message") or (
+                "Thanks — your replacement Pulse is lined up for tomorrow. "
                 "That uses today's one amendment."
             ),
             "entry": entry,
@@ -11988,11 +12063,12 @@ def submit_pulse_question_suggestion(payload: PulseQuestionSuggestion):
         "active_from_day_key": None,
     }
     pulse_question_suggestions.append(entry)
+    auto_approve_pulse_question_for_tomorrow(entry, reviewed_by="auto")
     save_runtime_state()
     submitter = entry.get("display_name") or entry.get("username") or entry.get("user_id")
     pulse_admin_notify(
         "\n".join([
-            "<b>New Pulse question submitted</b>",
+            "<b>New Pulse question — auto-approved for tomorrow</b>",
             f"ID: <code>{entry['id']}</code>",
             f"Pool: <b>{escape(pool.title())}</b>",
             f"Category: <b>{escape(category)}</b>",
@@ -12000,7 +12076,7 @@ def submit_pulse_question_suggestion(payload: PulseQuestionSuggestion):
             "",
             f"<code>{escape(question)}</code>",
             "",
-            "Review in Feature Admin or wait for F.O.X review buttons.",
+            "Queued for tomorrow. Unapprove in Feature Admin if it is not relevant.",
         ]),
         PULSE_QUESTIONS_TOPIC_ID,
     )
@@ -12014,11 +12090,11 @@ def submit_pulse_question_suggestion(payload: PulseQuestionSuggestion):
     can_submit_another = pulse_can_submit_another_question(user_id, username)
     if can_submit_another:
         success_message = (
-            "Your Pulse has been sent for approval to @Ardyn_Sky. "
-            "Once approved, it will be available for members to answer within the next 24 hours."
+            "Your Pulse is lined up for tomorrow. "
+            "Open Pulse to collect your EXP, and members can answer it from the next UK day."
         )
     else:
-        success_message = "Both of today’s Pulse questions are with @Ardyn_Sky for review."
+        success_message = "Both of today’s Pulse questions are lined up for tomorrow."
     return {
         "status": "ok",
         "message": success_message,
@@ -12070,14 +12146,14 @@ def pulse_question_suggestion_status(user_id: int | None = None, username: str |
         if pulse_rejection_replacement_used_today(user_id, username):
             message = "You've used today's one replacement attempt. New questions unlock at midnight UK time."
         elif submissions_total_today >= PULSE_DAILY_QUESTION_LIMIT:
-            message = "Both of today’s Pulse questions are already with @Ardyn_Sky for review."
+            message = "Both of today’s Pulse questions are lined up for tomorrow."
         else:
-            message = "Both of today’s Pulse questions are already with @Ardyn_Sky for review."
+            message = "Both of today’s Pulse questions are lined up for tomorrow."
     elif replacement_open and has_approved_today:
         # Lead with the approval — do not pair "approved" with "not approved"
         # in one line (that reads like a contradictory review decision).
         message = (
-            "Your Pulse was approved. You still have one replacement attempt today "
+            "Your Pulse is lined up for tomorrow. You still have one replacement attempt today "
             "if you want to rewrite the other question."
         )
     elif replacement_open:
@@ -12086,9 +12162,11 @@ def pulse_question_suggestion_status(user_id: int | None = None, username: str |
             "choose your words carefully."
         )
     elif latest_entry and latest_entry.get("status") == "pending_review":
-        message = "Your Pulse is with @Ardyn_Sky for review. You can submit one more today."
+        message = "Your Pulse is waiting on a Feature Admin amend. You can submit one more today."
     elif latest_entry and latest_entry.get("status") == "approved":
-        message = "Your Pulse has been approved. You can submit one more today."
+        message = "Your Pulse is lined up for tomorrow. You can submit one more today."
+    elif latest_entry and latest_entry.get("status") == "unapproved":
+        message = "Your latest Pulse was unapproved. You can submit one more today."
     else:
         message = "You can submit one more Pulse question today."
 
@@ -12722,6 +12800,12 @@ def bot_update_pulse_question_suggestion(suggestion_id: int, payload: dict | Non
     if not entry:
         return {"status": "error", "message": "Pulse question suggestion not found."}
     payload = payload or {}
+    if payload.get("unapprove"):
+        if payload.get("reviewed_by") is not None:
+            entry["reviewed_by"] = payload.get("reviewed_by")
+        apply_admin_pulse_question_action(entry, "unapprove")
+        save_runtime_state()
+        return {"status": "ok", "entry": entry}
     if payload.get("reject"):
         reason = (payload.get("rejection_reason") or "").strip()
         if not reason:

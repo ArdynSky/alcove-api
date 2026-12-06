@@ -215,9 +215,19 @@ def reset_checkpoint(user_id: Any) -> dict | None:
 def approval_metadata(user_id: Any, kind: str, entry: dict, *, checkpoint: dict | None | bool = False) -> dict:
     checkpoint = reset_checkpoint(user_id) if checkpoint is False else checkpoint
     approved_at = entry.get("progression_approved_at") or entry.get("reviewed_at") or entry.get("published_at")
-    approved = str(entry.get("status") or entry.get("review_status") or "").lower() == "approved"
-    eligible = approved
+    status = str(entry.get("status") or entry.get("review_status") or "").lower()
+    approved = status == "approved"
+    revoked = bool(entry.get("progression_revoked_at")) or status in {"unapproved", "rejected", "deleted"}
+    eligible = approved and not revoked
     if checkpoint:
         sid = str(entry.get("suggestion_id") or entry.get("spotlight_id") or entry.get("id"))
-        eligible = approved and sid not in checkpoint["blocked_approvals"].get(kind, []) and profiles._parse_ts(approved_at) > profiles._parse_ts(checkpoint["reset_at"])
-    return {"progression_eligible": bool(eligible), "progression_approved_at": approved_at}
+        eligible = (
+            eligible
+            and sid not in checkpoint["blocked_approvals"].get(kind, [])
+            and profiles._parse_ts(approved_at) > profiles._parse_ts(checkpoint["reset_at"])
+        )
+    return {
+        "progression_eligible": bool(eligible),
+        "progression_approved_at": approved_at,
+        "progression_revoked_at": entry.get("progression_revoked_at") or None,
+    }

@@ -646,6 +646,114 @@ class AdminMemberProfilePayload(BaseModel):
     replace: bool = False
 
 
+def _exp_required_for_level(level: int) -> int:
+    lv = max(1, int(level or 1))
+    return 150 + lv * 50
+
+
+def _subtract_exp(profile: dict, amount: int) -> None:
+    remaining = max(0, int(amount or 0))
+    level = max(1, int(profile.get("level") or 1))
+    exp = max(0, int(profile.get("exp") or 0))
+    while remaining > 0:
+        if exp >= remaining:
+            exp -= remaining
+            remaining = 0
+            break
+        remaining -= exp
+        if level <= 1:
+            exp = 0
+            remaining = 0
+            break
+        level -= 1
+        exp = _exp_required_for_level(level)
+    profile["level"] = level
+    profile["exp"] = exp
+    profile["expMax"] = _exp_required_for_level(level)
+    exp_view = _as_dict(profile.get("expView"))
+    exp_view["level"] = level
+    exp_view["exp"] = exp
+    profile["expView"] = exp_view
+
+
+def revoke_claim_events(user_id: str, event_prefixes: list[str] | tuple[str, ...] | str) -> dict:
+    """Remove matching claim receipts / history rows and subtract their EXP.
+
+    ``event_prefixes`` matches exact ids and scoped variants like
+    ``pulse-approved:12:reset:TOKEN``.
+    """
+    key = str(user_id or "").strip()
+    prefixes = [str(item).strip() for item in (
+        [event_prefixes] if isinstance(event_prefixes, str) else list(event_prefixes or [])
+    ) if str(item or "").strip()]
+    if not key or not prefixes:
+        return {"revoked": False, "amount": 0, "event_ids": []}
+
+    def matches(event_id: str) -> bool:
+        value = str(event_id or "")
+        for prefix in prefixes:
+            if value == prefix or value.startswith(f"{prefix}:"):
+                return True
+        return False
+
+    with _LOCK:
+        profile = _load_stored_profile(key)
+        if profile is None:
+            return {"revoked": False, "amount": 0, "event_ids": []}
+        history = list(profile.get("expHistory") or [])
+        matched_ids: list[str] = []
+        amount = 0
+        kept = []
+        for row in history:
+            if not isinstance(row, dict):
+                continue
+            event_id = str(row.get("id") or "")
+            if matches(event_id):
+                matched_ids.append(event_id)
+                try:
+                    amount += max(0, int(row.get("amount") or row.get("exp") or 0))
+                except (TypeError, ValueError):
+                    pass
+                continue
+            kept.append(row)
+        claim_ids = _as_dict(profile.get("claimEventIds"))
+        approval_claims = _as_dict(profile.get("approvalClaims"))
+        for event_id in list(claim_ids.keys()):
+            if matches(event_id):
+                matched_ids.append(str(event_id))
+                claim_ids.pop(event_id, None)
+        for event_id in list(approval_claims.keys()):
+            if matches(event_id):
+                matched_ids.append(str(event_id))
+                approval_claims.pop(event_id, None)
+        matched_ids = sorted(set(matched_ids))
+        if not matched_ids and amount <= 0:
+            return {"revoked": False, "amount": 0, "event_ids": []}
+        revoked_pulse_ids = {
+            str(item).split(":")[1]
+            for item in matched_ids
+            if str(item).startswith("pulse-approved:") and len(str(item).split(":")) >= 2
+        }
+        # Rolling history can prune the original grant row; fall back to first-approval EXP.
+        if amount <= 0 and revoked_pulse_ids:
+            amount = 50 * len(revoked_pulse_ids)
+        profile["expHistory"] = kept
+        profile["claimEventIds"] = claim_ids
+        profile["approvalClaims"] = approval_claims
+        if amount > 0:
+            _subtract_exp(profile, amount)
+        stats = _as_dict(profile.get("stats"))
+        if revoked_pulse_ids:
+            try:
+                stats["pulseSubmitted"] = max(0, int(stats.get("pulseSubmitted") or 0) - len(revoked_pulse_ids))
+            except (TypeError, ValueError):
+                stats["pulseSubmitted"] = 0
+            profile["stats"] = stats
+        profile["updated_at"] = _now()
+        _store_profile(key, normalize_profile(profile))
+    return {"revoked": True, "amount": amount, "event_ids": matched_ids}
+
+
 @router.get("/profile")
 def get_my_profile(
     init_data: str | None = None,
