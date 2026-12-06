@@ -154,6 +154,74 @@ class PulseAutoApproveTests(unittest.TestCase):
         self.assertEqual(row["status"], "unapproved")
         self.assertTrue(row.get("progression_revoked_at"))
 
+    def test_stale_profile_sync_cannot_restore_revoked_pulse_exp(self):
+        self._seed_member_progress("4242", 77, amount=50)
+        revoked = member_progress.revoke_claim_events("4242", "pulse-approved:77")
+        self.assertTrue(revoked["revoked"])
+        after = member_progress.load_profile("4242")
+        self.assertEqual(after["exp"], 30)
+        self.assertIn("pulse-approved:77", after.get("revokedClaimEventIds") or {})
+
+        stale = {
+            "level": 2,
+            "exp": 80,
+            "expMax": 250,
+            "updated_at": "2099-01-01T00:00:00+00:00",
+            "stats": {"pulseSubmitted": 1},
+            "claimEventIds": {"pulse-approved:77": True},
+            "approvalClaims": {"pulse-approved:77": True},
+            "expHistory": [
+                {
+                    "id": "pulse-approved:77",
+                    "amount": 50,
+                    "actionKey": "pulse_question_1",
+                    "at": "2026-12-06T12:00:00Z",
+                    "day": "2026-12-06",
+                }
+            ],
+        }
+        saved = member_progress.save_profile("4242", stale, replace=False)
+        self.assertEqual(saved["exp"], 30)
+        self.assertNotIn("pulse-approved:77", saved.get("claimEventIds") or {})
+        self.assertNotIn("pulse-approved:77", saved.get("approvalClaims") or {})
+        self.assertEqual(saved["stats"]["pulseSubmitted"], 0)
+        self.assertIn("pulse-approved:77", saved.get("revokedClaimEventIds") or {})
+
+    def test_resubmit_applies_pool_before_auto_approve(self):
+        entry = {
+            "id": 91,
+            "pool": "green",
+            "category": "General",
+            "question": "Old rejected",
+            "status": "rejected",
+            "resubmit_allowed": True,
+            "user_id": 4242,
+            "username": "member",
+            "display_name": "Member",
+            "rejection_reason": "off topic",
+            "reviewed_at": "2026-12-06T10:00:00+00:00",
+        }
+        main.pulse_question_suggestions.append(entry)
+        with mock.patch.object(main, "pulse_rejection_replacement_used_today", return_value=False), \
+             mock.patch.object(main, "find_resubmittable_rejected_pulse_question", return_value=entry), \
+             mock.patch.object(main, "pulse_consume_rejection_replacement"), \
+             mock.patch.object(main, "ensure_single_red_slot") as ensure_red, \
+             mock.patch.object(main, "archive_pulse_question_from_suggestion") as archive:
+            result = main.resubmit_rejected_pulse_question(
+                4242,
+                "member",
+                "Replacement red pulse question?",
+                pool="red",
+                category="General",
+            )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(entry["pool"], "red")
+        self.assertEqual(entry["status"], "approved")
+        ensure_red.assert_called()
+        archive.assert_called()
+        archived_entry = archive.call_args[0][0]
+        self.assertEqual(archived_entry.get("pool"), "red")
+
 
 if __name__ == "__main__":
     unittest.main()

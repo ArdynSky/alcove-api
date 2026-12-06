@@ -3549,7 +3549,14 @@ def find_resubmittable_rejected_pulse_question(user_id: int | None = None, usern
     return matches[0]
 
 
-def resubmit_rejected_pulse_question(user_id: int | None, username: str | None, question: str) -> dict:
+def resubmit_rejected_pulse_question(
+    user_id: int | None,
+    username: str | None,
+    question: str,
+    *,
+    pool: str | None = None,
+    category: str | None = None,
+) -> dict:
     if pulse_rejection_replacement_used_today(user_id, username):
         return {
             "status": "error",
@@ -3566,7 +3573,12 @@ def resubmit_rejected_pulse_question(user_id: int | None, username: str | None, 
     entry["rejection_reason"] = None
     entry["resubmit_allowed"] = False
     entry["resubmitted_at"] = now_iso()
+    if pool:
+        entry["pool"] = (pool or "green").strip().lower()
+    if category:
+        entry["category"] = (category or "").strip() or entry.get("category") or "General"
     pulse_consume_rejection_replacement(user_id, username, keep_entry_id=entry.get("id"))
+    # Pool/category must be set before schedule/archive so red-slot + archive stay correct.
     auto_approve_pulse_question_for_tomorrow(entry, reviewed_by="auto_resubmit")
     submitter = entry.get("display_name") or entry.get("username") or entry.get("user_id")
     pulse_admin_notify(
@@ -12019,12 +12031,16 @@ def submit_pulse_question_suggestion(payload: PulseQuestionSuggestion):
     # If a rejected question still has today's one replace attempt, amend that row
     # instead of creating another free submission.
     if using_replacement_slot:
-        result = resubmit_rejected_pulse_question(user_id, username, question)
+        result = resubmit_rejected_pulse_question(
+            user_id,
+            username,
+            question,
+            pool=pool,
+            category=category,
+        )
         if result.get("status") != "ok":
             return result
         entry = result.get("entry") or {}
-        entry["pool"] = pool
-        entry["category"] = category
         save_runtime_state()
         submissions_today = pulse_question_submissions_today_count(user_id, username)
         can_submit_another = pulse_can_submit_another_question(user_id, username)
