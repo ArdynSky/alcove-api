@@ -293,6 +293,45 @@ def _pending_rewards_without_receipts(rows: Any, receipts: dict) -> list:
     return out[-40:]
 
 
+def _approval_claim_amount(value: Any, fallback: int = 0) -> int:
+    if isinstance(value, dict):
+        try:
+            amount = max(0, int(value.get("amount") or value.get("exp") or 0))
+        except (TypeError, ValueError):
+            amount = 0
+        return amount or max(0, int(fallback or 0))
+    if value is True:
+        return max(0, int(fallback or 0))
+    try:
+        amount = max(0, int(value or 0))
+    except (TypeError, ValueError):
+        amount = 0
+    return amount or max(0, int(fallback or 0))
+
+
+def _normalize_approval_claims(raw: Any) -> dict:
+    out: dict = {}
+    for key, value in _as_dict(raw).items():
+        claim_id = str(key)[:240]
+        if not claim_id or not value:
+            continue
+        amount = _approval_claim_amount(value)
+        out[claim_id] = {"amount": amount} if amount > 0 else True
+    return out
+
+
+def _merge_approval_claims(left: Any, right: Any) -> dict:
+    merged = _normalize_approval_claims(left)
+    for key, value in _normalize_approval_claims(right).items():
+        existing = merged.get(key)
+        if existing is None:
+            merged[key] = value
+            continue
+        amount = max(_approval_claim_amount(existing), _approval_claim_amount(value))
+        merged[key] = {"amount": amount} if amount > 0 else True
+    return merged
+
+
 def normalize_profile(raw: Any) -> dict:
     data = _as_dict(raw)
     owned_in = _as_dict(data.get("owned"))
@@ -331,7 +370,8 @@ def normalize_profile(raw: Any) -> dict:
         "claimReceipts": claim_receipts,
         "claimEventIds": _trim_dict(data.get("claimEventIds"), MAX_CLAIM_EVENT_IDS),
         # Approval receipts outlive the rolling general event/history windows.
-        "approvalClaims": {str(k): True for k, v in _as_dict(data.get("approvalClaims")).items() if v and len(str(k)) <= 240},
+        # Values may be True (legacy) or {"amount": N} so clawbacks stay accurate after history prune.
+        "approvalClaims": _normalize_approval_claims(data.get("approvalClaims")),
         # Authoritative clawbacks (e.g. Pulse unapprove) that survive stale client uploads.
         "revokedClaimEventIds": {
             str(k)[:240]: True
@@ -495,7 +535,7 @@ def merge_profiles(base: dict | None, incoming: dict | None) -> dict:
         "levelRewardsClaimed": _union_str_list(left["levelRewardsClaimed"], right["levelRewardsClaimed"]),
         "claimReceipts": {**left["claimReceipts"], **right["claimReceipts"]},
         "claimEventIds": {**left["claimEventIds"], **right["claimEventIds"]},
-        "approvalClaims": {**left["approvalClaims"], **right["approvalClaims"]},
+        "approvalClaims": _merge_approval_claims(left.get("approvalClaims"), right.get("approvalClaims")),
         "revokedClaimEventIds": revoked_claims,
         "expHistory": _dedupe_exp_history(older.get("expHistory"), newer.get("expHistory")),
         "achievementsClaimed": _union_str_list(left["achievementsClaimed"], right["achievementsClaimed"]),
@@ -797,7 +837,7 @@ def revoke_claim_events(user_id: str, event_prefixes: list[str] | tuple[str, ...
             return {"revoked": False, "amount": 0, "event_ids": []}
         history = list(profile.get("expHistory") or [])
         matched_ids: list[str] = []
-        amount = 0
+        amount_by_id: dict[str, int] = {}
         kept = []
         for row in history:
             if not isinstance(row, dict):
@@ -806,7 +846,9 @@ def revoke_claim_events(user_id: str, event_prefixes: list[str] | tuple[str, ...
             if matches(event_id):
                 matched_ids.append(event_id)
                 try:
-                    amount += max(0, int(row.get("amount") or row.get("exp") or 0))
+                    amount_by_id[event_id] = amount_by_id.get(event_id, 0) + max(
+                        0, int(row.get("amount") or row.get("exp") or 0)
+                    )
                 except (TypeError, ValueError):
                     pass
                 continue
@@ -818,20 +860,29 @@ def revoke_claim_events(user_id: str, event_prefixes: list[str] | tuple[str, ...
                 matched_ids.append(str(event_id))
                 claim_ids.pop(event_id, None)
         for event_id in list(approval_claims.keys()):
-            if matches(event_id):
-                matched_ids.append(str(event_id))
-                approval_claims.pop(event_id, None)
+            if not matches(event_id):
+                continue
+            matched_ids.append(str(event_id))
+            if amount_by_id.get(event_id, 0) <= 0:
+                amount_by_id[event_id] = _approval_claim_amount(approval_claims.get(event_id), 50)
+            approval_claims.pop(event_id, None)
         matched_ids = sorted(set(matched_ids))
-        if not matched_ids and amount <= 0:
-            return {"revoked": False, "amount": 0, "event_ids": []}
         revoked_pulse_ids = {
             str(item).split(":")[1]
             for item in matched_ids
             if str(item).startswith("pulse-approved:") and len(str(item).split(":")) >= 2
         }
-        # Rolling history can prune the original grant row; fall back to first-approval EXP.
-        if amount <= 0 and revoked_pulse_ids:
-            amount = 50 * len(revoked_pulse_ids)
+        for pulse_id in revoked_pulse_ids:
+            exact = f"pulse-approved:{pulse_id}"
+            if not any(
+                key == exact or key.startswith(f"{exact}:")
+                for key, value in amount_by_id.items()
+                if value > 0
+            ):
+                amount_by_id[exact] = 50
+        amount = sum(max(0, int(value or 0)) for value in amount_by_id.values())
+        if not matched_ids and amount <= 0:
+            return {"revoked": False, "amount": 0, "event_ids": []}
         revoked = _as_dict(profile.get("revokedClaimEventIds"))
         for prefix in prefixes:
             revoked[prefix] = True
