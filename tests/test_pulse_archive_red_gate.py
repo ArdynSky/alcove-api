@@ -142,6 +142,36 @@ class PulseArchiveRedGateTests(unittest.TestCase):
         questions = self._payload().get("questions") or []
         self.assertFalse(any(q.get("pool") == "red" for q in questions))
 
+    def test_future_green_stays_hidden_until_live_day(self):
+        tomorrow = main.pulse_next_day_key()
+        main.archive_pulse_question_from_suggestion({
+            "id": 904,
+            "pool": "green",
+            "status": "approved",
+            "question": "What should wait until tomorrow to show in Archive?",
+            "category": "General",
+            "active_from_day_key": tomorrow,
+            "submitted_at": "2026-01-01T00:00:00+00:00",
+            "reviewed_at": "2026-01-01T00:00:00+00:00",
+            "user_id": 7,
+            "username": "admin",
+            "display_name": "Admin",
+            "source": "test",
+        })
+        self._archive_green(suggestion_id=905)
+        questions = self._payload().get("questions") or []
+        texts = [q.get("question") or "" for q in questions]
+        self.assertTrue(any("kind of day" in text for text in texts))
+        self.assertFalse(any("wait until tomorrow" in text for text in texts))
+        self.assertFalse(main.member_pulse_archive_entry_live({
+            "active_from_day_key": tomorrow,
+            "pool": "green",
+        }))
+        self.assertTrue(main.member_pulse_archive_entry_live({
+            "active_from_day_key": main.pulse_day_key(),
+            "pool": "green",
+        }))
+
 
 if __name__ == "__main__":
     unittest.main()
