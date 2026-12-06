@@ -293,6 +293,45 @@ def _pending_rewards_without_receipts(rows: Any, receipts: dict) -> list:
     return out[-40:]
 
 
+def _approval_claim_amount(value: Any, fallback: int = 0) -> int:
+    if isinstance(value, dict):
+        try:
+            amount = max(0, int(value.get("amount") or value.get("exp") or 0))
+        except (TypeError, ValueError):
+            amount = 0
+        return amount or max(0, int(fallback or 0))
+    if value is True:
+        return max(0, int(fallback or 0))
+    try:
+        amount = max(0, int(value or 0))
+    except (TypeError, ValueError):
+        amount = 0
+    return amount or max(0, int(fallback or 0))
+
+
+def _normalize_approval_claims(raw: Any) -> dict:
+    out: dict = {}
+    for key, value in _as_dict(raw).items():
+        claim_id = str(key)[:240]
+        if not claim_id or not value:
+            continue
+        amount = _approval_claim_amount(value)
+        out[claim_id] = {"amount": amount} if amount > 0 else True
+    return out
+
+
+def _merge_approval_claims(left: Any, right: Any) -> dict:
+    merged = _normalize_approval_claims(left)
+    for key, value in _normalize_approval_claims(right).items():
+        existing = merged.get(key)
+        if existing is None:
+            merged[key] = value
+            continue
+        amount = max(_approval_claim_amount(existing), _approval_claim_amount(value))
+        merged[key] = {"amount": amount} if amount > 0 else True
+    return merged
+
+
 def normalize_profile(raw: Any) -> dict:
     data = _as_dict(raw)
     owned_in = _as_dict(data.get("owned"))
@@ -331,7 +370,14 @@ def normalize_profile(raw: Any) -> dict:
         "claimReceipts": claim_receipts,
         "claimEventIds": _trim_dict(data.get("claimEventIds"), MAX_CLAIM_EVENT_IDS),
         # Approval receipts outlive the rolling general event/history windows.
-        "approvalClaims": {str(k): True for k, v in _as_dict(data.get("approvalClaims")).items() if v and len(str(k)) <= 240},
+        # Values may be True (legacy) or {"amount": N} so clawbacks stay accurate after history prune.
+        "approvalClaims": _normalize_approval_claims(data.get("approvalClaims")),
+        # Authoritative clawbacks (e.g. Pulse unapprove) that survive stale client uploads.
+        "revokedClaimEventIds": {
+            str(k)[:240]: True
+            for k, v in _as_dict(data.get("revokedClaimEventIds")).items()
+            if v and str(k).strip()
+        },
         "expHistory": _dedupe_exp_history(data.get("expHistory")),
         "achievementsClaimed": _union_str_list(data.get("achievementsClaimed"))[:200],
         "achievementsNotified": _union_str_list(data.get("achievementsNotified"))[:200],
@@ -348,13 +394,63 @@ def normalize_profile(raw: Any) -> dict:
     }
 
 
+def _event_matches_revoked(event_id: str, revoked_keys) -> bool:
+    value = str(event_id or "")
+    if not value:
+        return False
+    for key in revoked_keys:
+        prefix = str(key or "").strip()
+        if not prefix:
+            continue
+        if value == prefix or value.startswith(f"{prefix}:") or prefix.startswith(f"{value}:"):
+            return True
+    return False
+
+
+def _profile_still_claims_revoked(profile: dict, revoked_keys) -> bool:
+    if not revoked_keys:
+        return False
+    for event_id in list(_as_dict(profile.get("claimEventIds")).keys()) + list(
+        _as_dict(profile.get("approvalClaims")).keys()
+    ):
+        if _event_matches_revoked(event_id, revoked_keys):
+            return True
+    for row in profile.get("expHistory") or []:
+        if isinstance(row, dict) and _event_matches_revoked(str(row.get("id") or ""), revoked_keys):
+            return True
+    return False
+
+
+def _strip_revoked_claims(profile: dict) -> dict:
+    revoked = _as_dict(profile.get("revokedClaimEventIds"))
+    if not revoked:
+        return profile
+    claim_ids = _as_dict(profile.get("claimEventIds"))
+    approval_claims = _as_dict(profile.get("approvalClaims"))
+    for event_id in list(claim_ids.keys()):
+        if _event_matches_revoked(event_id, revoked):
+            claim_ids.pop(event_id, None)
+    for event_id in list(approval_claims.keys()):
+        if _event_matches_revoked(event_id, revoked):
+            approval_claims.pop(event_id, None)
+    history = []
+    for row in profile.get("expHistory") or []:
+        if isinstance(row, dict) and _event_matches_revoked(str(row.get("id") or ""), revoked):
+            continue
+        history.append(row)
+    profile["claimEventIds"] = claim_ids
+    profile["approvalClaims"] = approval_claims
+    profile["expHistory"] = history
+    return profile
+
+
 def merge_profiles(base: dict | None, incoming: dict | None) -> dict:
     left = normalize_profile(base)
     right = normalize_profile(incoming)
     if not base:
-        return right
+        return _strip_revoked_claims(right)
     if not incoming:
-        return left
+        return _strip_revoked_claims(left)
 
     left_ts = _parse_ts(left.get("updated_at"))
     right_ts = _parse_ts(right.get("updated_at"))
@@ -374,7 +470,7 @@ def merge_profiles(base: dict | None, incoming: dict | None) -> dict:
         if winner is not None:
             merged = dict(winner)
             merged["updated_at"] = winner.get("updated_at") or _now()
-            return normalize_profile(merged)
+            return normalize_profile(_strip_revoked_claims(merged))
 
     owned = {key: _union_str_list(left["owned"].get(key), right["owned"].get(key)) for key in OWNED_LIST_KEYS}
     stats = {}
@@ -392,6 +488,10 @@ def merge_profiles(base: dict | None, incoming: dict | None) -> dict:
     left_reset_at = str(left.get("progressionResetAt") or "")
     right_reset_at = str(right.get("progressionResetAt") or "")
     reset_at = right_reset_at if _parse_ts(right_reset_at) >= _parse_ts(left_reset_at) else left_reset_at
+    revoked_claims = {
+        **_as_dict(left.get("revokedClaimEventIds")),
+        **_as_dict(right.get("revokedClaimEventIds")),
+    }
 
     if left["level"] > right["level"]:
         level, exp, exp_max, exp_view = left["level"], left["exp"], left["expMax"], left["expView"]
@@ -402,6 +502,20 @@ def merge_profiles(base: dict | None, incoming: dict | None) -> dict:
         exp = max(left["exp"], right["exp"])
         exp_max = max(left["expMax"], right["expMax"])
         exp_view = newer["expView"]
+
+    # Stale Mini App uploads must not restore clawed-back Pulse approval EXP.
+    left_dirty = _profile_still_claims_revoked(left, revoked_claims)
+    right_dirty = _profile_still_claims_revoked(right, revoked_claims)
+    if revoked_claims and left_dirty != right_dirty:
+        clean = right if left_dirty else left
+        level = clean["level"]
+        exp = clean["exp"]
+        exp_max = clean["expMax"]
+        exp_view = clean["expView"]
+        try:
+            stats["pulseSubmitted"] = max(0, int(clean.get("stats", {}).get("pulseSubmitted") or 0))
+        except (TypeError, ValueError):
+            stats["pulseSubmitted"] = 0
 
     merged = {
         **older,
@@ -421,7 +535,8 @@ def merge_profiles(base: dict | None, incoming: dict | None) -> dict:
         "levelRewardsClaimed": _union_str_list(left["levelRewardsClaimed"], right["levelRewardsClaimed"]),
         "claimReceipts": {**left["claimReceipts"], **right["claimReceipts"]},
         "claimEventIds": {**left["claimEventIds"], **right["claimEventIds"]},
-        "approvalClaims": {**left["approvalClaims"], **right["approvalClaims"]},
+        "approvalClaims": _merge_approval_claims(left.get("approvalClaims"), right.get("approvalClaims")),
+        "revokedClaimEventIds": revoked_claims,
         "expHistory": _dedupe_exp_history(older.get("expHistory"), newer.get("expHistory")),
         "achievementsClaimed": _union_str_list(left["achievementsClaimed"], right["achievementsClaimed"]),
         "achievementsNotified": _union_str_list(left["achievementsNotified"], right["achievementsNotified"]),
@@ -434,7 +549,7 @@ def merge_profiles(base: dict | None, incoming: dict | None) -> dict:
         "equippedAchievements": newer.get("equippedAchievements") or older.get("equippedAchievements") or [],
         "updated_at": newer.get("updated_at") or _now(),
     }
-    return normalize_profile(merged)
+    return normalize_profile(_strip_revoked_claims(merged))
 
 
 def _load_stored_profile(key: str) -> dict | None:
@@ -564,7 +679,27 @@ def save_profile(user_id: str, incoming: dict, *, replace: bool = False) -> dict
             (current or {}).get("memberSince")
         )
         payload["memberSince"] = authoritative_member_since or preserved_member_since
-        merged = payload if replace or current is None else merge_profiles(current, payload)
+        if replace or current is None:
+            if current is not None:
+                # Keep server clawbacks even on replace=True so stale clients cannot undo them.
+                payload["revokedClaimEventIds"] = {
+                    **_as_dict(current.get("revokedClaimEventIds")),
+                    **_as_dict(payload.get("revokedClaimEventIds")),
+                }
+                revoked = _as_dict(payload.get("revokedClaimEventIds"))
+                if revoked and _profile_still_claims_revoked(payload, revoked) and not _profile_still_claims_revoked(current, revoked):
+                    payload["level"] = current.get("level")
+                    payload["exp"] = current.get("exp")
+                    payload["expMax"] = current.get("expMax")
+                    payload["expView"] = current.get("expView")
+                    stats = _as_dict(payload.get("stats"))
+                    current_stats = _as_dict(current.get("stats"))
+                    if "pulseSubmitted" in current_stats:
+                        stats["pulseSubmitted"] = current_stats.get("pulseSubmitted")
+                        payload["stats"] = stats
+            merged = normalize_profile(_strip_revoked_claims(payload))
+        else:
+            merged = merge_profiles(current, payload)
         merged["memberSince"] = authoritative_member_since or preserved_member_since
         if not merged.get("updated_at"):
             merged["updated_at"] = _now()
@@ -644,6 +779,131 @@ class AdminMemberProfilePayload(BaseModel):
     admin_secret: str
     profile: dict[str, Any] = Field(default_factory=dict)
     replace: bool = False
+
+
+def _exp_required_for_level(level: int) -> int:
+    lv = max(1, int(level or 1))
+    return 150 + lv * 50
+
+
+def _subtract_exp(profile: dict, amount: int) -> None:
+    remaining = max(0, int(amount or 0))
+    level = max(1, int(profile.get("level") or 1))
+    exp = max(0, int(profile.get("exp") or 0))
+    while remaining > 0:
+        if exp >= remaining:
+            exp -= remaining
+            remaining = 0
+            break
+        remaining -= exp
+        if level <= 1:
+            exp = 0
+            remaining = 0
+            break
+        level -= 1
+        exp = _exp_required_for_level(level)
+    profile["level"] = level
+    profile["exp"] = exp
+    profile["expMax"] = _exp_required_for_level(level)
+    exp_view = _as_dict(profile.get("expView"))
+    exp_view["level"] = level
+    exp_view["exp"] = exp
+    profile["expView"] = exp_view
+
+
+def revoke_claim_events(user_id: str, event_prefixes: list[str] | tuple[str, ...] | str) -> dict:
+    """Remove matching claim receipts / history rows and subtract their EXP.
+
+    ``event_prefixes`` matches exact ids and scoped variants like
+    ``pulse-approved:12:reset:TOKEN``.
+    """
+    key = str(user_id or "").strip()
+    prefixes = [str(item).strip() for item in (
+        [event_prefixes] if isinstance(event_prefixes, str) else list(event_prefixes or [])
+    ) if str(item or "").strip()]
+    if not key or not prefixes:
+        return {"revoked": False, "amount": 0, "event_ids": []}
+
+    def matches(event_id: str) -> bool:
+        value = str(event_id or "")
+        for prefix in prefixes:
+            if value == prefix or value.startswith(f"{prefix}:"):
+                return True
+        return False
+
+    with _LOCK:
+        profile = _load_stored_profile(key)
+        if profile is None:
+            return {"revoked": False, "amount": 0, "event_ids": []}
+        history = list(profile.get("expHistory") or [])
+        matched_ids: list[str] = []
+        amount_by_id: dict[str, int] = {}
+        kept = []
+        for row in history:
+            if not isinstance(row, dict):
+                continue
+            event_id = str(row.get("id") or "")
+            if matches(event_id):
+                matched_ids.append(event_id)
+                try:
+                    amount_by_id[event_id] = amount_by_id.get(event_id, 0) + max(
+                        0, int(row.get("amount") or row.get("exp") or 0)
+                    )
+                except (TypeError, ValueError):
+                    pass
+                continue
+            kept.append(row)
+        claim_ids = _as_dict(profile.get("claimEventIds"))
+        approval_claims = _as_dict(profile.get("approvalClaims"))
+        for event_id in list(claim_ids.keys()):
+            if matches(event_id):
+                matched_ids.append(str(event_id))
+                claim_ids.pop(event_id, None)
+        for event_id in list(approval_claims.keys()):
+            if not matches(event_id):
+                continue
+            matched_ids.append(str(event_id))
+            if amount_by_id.get(event_id, 0) <= 0:
+                amount_by_id[event_id] = _approval_claim_amount(approval_claims.get(event_id), 50)
+            approval_claims.pop(event_id, None)
+        matched_ids = sorted(set(matched_ids))
+        revoked_pulse_ids = {
+            str(item).split(":")[1]
+            for item in matched_ids
+            if str(item).startswith("pulse-approved:") and len(str(item).split(":")) >= 2
+        }
+        for pulse_id in revoked_pulse_ids:
+            exact = f"pulse-approved:{pulse_id}"
+            if not any(
+                key == exact or key.startswith(f"{exact}:")
+                for key, value in amount_by_id.items()
+                if value > 0
+            ):
+                amount_by_id[exact] = 50
+        amount = sum(max(0, int(value or 0)) for value in amount_by_id.values())
+        if not matched_ids and amount <= 0:
+            return {"revoked": False, "amount": 0, "event_ids": []}
+        revoked = _as_dict(profile.get("revokedClaimEventIds"))
+        for prefix in prefixes:
+            revoked[prefix] = True
+        for event_id in matched_ids:
+            revoked[str(event_id)] = True
+        profile["expHistory"] = kept
+        profile["claimEventIds"] = claim_ids
+        profile["approvalClaims"] = approval_claims
+        profile["revokedClaimEventIds"] = revoked
+        if amount > 0:
+            _subtract_exp(profile, amount)
+        stats = _as_dict(profile.get("stats"))
+        if revoked_pulse_ids:
+            try:
+                stats["pulseSubmitted"] = max(0, int(stats.get("pulseSubmitted") or 0) - len(revoked_pulse_ids))
+            except (TypeError, ValueError):
+                stats["pulseSubmitted"] = 0
+            profile["stats"] = stats
+        profile["updated_at"] = _now()
+        _store_profile(key, normalize_profile(_strip_revoked_claims(profile)))
+    return {"revoked": True, "amount": amount, "event_ids": matched_ids}
 
 
 @router.get("/profile")
