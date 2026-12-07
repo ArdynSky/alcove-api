@@ -753,6 +753,49 @@ class SafetyEnforcementTests(unittest.TestCase):
         self.assertEqual(blocked.status_code, 409)
         self.assertEqual(member_client.get("/api/exp-grants", params={"user_id": 902}).json()["grants"], [])
 
+    def test_teach_and_care_resolve_without_telegram_admin_id(self):
+        """Feature Admin in a normal browser only has the admin secret."""
+        taught = self.client.post(
+            "/api/admin/safety/teach",
+            json={
+                "admin_secret": SECRET,
+                "decision": "remove",
+                "phrase": "this wording should be flagged later",
+                "queue_item_id": "tone:browser-1",
+                "source": "feature_admin",
+            },
+        )
+        self.assertEqual(taught.status_code, 200, taught.text)
+        self.assertEqual(taught.json()["terminology"]["decision"], "remove")
+        self.assertIsNone(taught.json()["terminology"]["admin_user_id"])
+
+        created = self.client.post(
+            "/api/bot-sync/care-reports",
+            headers=BOT_HEADERS,
+            json={
+                "reporter_id": 910,
+                "target_user_id": 504,
+                "chat_id": -100555,
+                "message_id": 99,
+                "reason": "harassment",
+                "note": "please remove this post from the group chat",
+                "source": "fox_care",
+            },
+        )
+        self.assertEqual(created.status_code, 200, created.text)
+        report_id = created.json()["report"]["id"]
+        resolved = self.client.post(
+            f"/api/admin/safety/care-reports/{report_id}/resolve",
+            json={
+                "admin_secret": SECRET,
+                "decision": "remove",
+                "phrase": "please remove this post",
+            },
+        )
+        self.assertEqual(resolved.status_code, 200, resolved.text)
+        self.assertEqual(resolved.json()["report"]["status"], "removed")
+        self.assertIsNone(resolved.json()["report"]["admin_user_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -505,7 +505,8 @@ class CareReportCreatePayload(BaseModel):
 class CareReportResolvePayload(BaseModel):
     admin_secret: str
     decision: Literal["keep", "remove", "teach"]
-    admin_user_id: int
+    # Optional so Feature Admin works from a normal browser (admin secret is enough).
+    admin_user_id: int | None = None
     phrase: str | None = None
 
 
@@ -530,7 +531,8 @@ class TerminologyTeachPayload(BaseModel):
     admin_secret: str
     decision: Literal["keep", "teach", "remove"]
     phrase: str
-    admin_user_id: int
+    # Optional so Feature Admin Remove/Keep/Teach works outside the Telegram Mini App.
+    admin_user_id: int | None = None
     queue_item_id: str | None = None
     source: str | None = None
     source_id: str | None = None
@@ -1887,7 +1889,7 @@ def resolve_care_report(report_id: str, payload: CareReportResolvePayload):
     decision = payload.decision
     if decision not in CARE_DECISIONS:
         raise _http(400, "decision must be keep, remove, or teach")
-    admin_user_id = _bounded_int(payload.admin_user_id, field="admin_user_id", required=True)
+    admin_user_id = _bounded_int(payload.admin_user_id, field="admin_user_id")
     new_status = CARE_DECISIONS[decision]
     conn = _db()
     try:
@@ -2215,7 +2217,7 @@ def admin_upsert_terminology(payload: TerminologyUpsertPayload):
 def admin_teach_from_flag(payload: TerminologyTeachPayload):
     """Teach / keep / remove wording from any moderation inbox row."""
     _require_admin(payload.admin_secret)
-    admin_user_id = _bounded_int(payload.admin_user_id, field="admin_user_id", required=True)
+    admin_user_id = _bounded_int(payload.admin_user_id, field="admin_user_id")
     queue_item_id = _queue_item_id(payload.queue_item_id)
     conn = _db()
     try:
