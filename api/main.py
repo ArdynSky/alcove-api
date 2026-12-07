@@ -1356,6 +1356,7 @@ def query_pulse_archive_questions(
     mine_only: bool = False,
     viewer_user_id: int | None = None,
     viewer_username: str | None = None,
+    live_on_or_before: str | None = None,
     page: int = 1,
     limit: int = 50,
 ) -> dict:
@@ -1387,6 +1388,13 @@ def query_pulse_archive_questions(
     if to_day:
         clauses.append("COALESCE(active_from_day_key, '') <= ?")
         params.append(to_day.strip())
+    if live_on_or_before:
+        # Member Archive: require a real live day that has already started.
+        clauses.append(
+            "active_from_day_key IS NOT NULL AND TRIM(active_from_day_key) != '' "
+            "AND active_from_day_key <= ?"
+        )
+        params.append(live_on_or_before.strip())
     if mine_only:
         viewer_username_clean = (viewer_username or "").strip().lower().lstrip("@")
         if viewer_user_id is not None:
@@ -1541,21 +1549,30 @@ def pulse_archive_answers_for_question(question: str, pool: str | None = None, l
     return result.get("entries") or []
 
 
+def member_pulse_archive_entry_live(entry: dict) -> bool:
+    """Member Archive only shows questions once their UK live day has started.
+
+    Auto-approve still writes tomorrow's lineup into the archive store early so
+    Feature Admin can unapprove it; the member Archive must wait until that day.
+    """
+    day = str(entry.get("active_from_day_key") or entry.get("day_key") or "").strip()
+    if not day:
+        return False
+    return day <= pulse_day_key()
+
+
 def member_pulse_archive_red_question_visible(entry: dict, answers: list[dict] | None = None) -> bool:
     """Hide Red Pulse from the member Archive until that day's heat target is reached.
 
     Admin approve still writes red into the archive store early; the member feed
     must not spoil the question text before community unlock.
     """
+    if not member_pulse_archive_entry_live(entry):
+        return False
     pool = (entry.get("pool") or "green").strip().lower()
     if pool != "red":
         return True
     day = str(entry.get("active_from_day_key") or entry.get("day_key") or "").strip()
-    if not day:
-        return False
-    today = pulse_day_key()
-    if day > today:
-        return False
     if pulse_heat_unlocked(day):
         return True
     answer_count = entry.get("answers_count")
@@ -1592,6 +1609,7 @@ def build_member_pulse_archive_payload(
         },
     }
     view_key = (view or "questions").strip().lower()
+    live_day = pulse_day_key()
     if view_key in {"questions", "all"}:
         question_result = query_pulse_archive_questions(
             pool=pool,
@@ -1604,6 +1622,8 @@ def build_member_pulse_archive_payload(
             mine_only=mine_only,
             viewer_user_id=viewer_user_id,
             viewer_username=viewer_username,
+            # Auto-approved tomorrow slots stay hidden until their UK live day.
+            live_on_or_before=live_day,
             page=page,
             limit=limit,
         )
@@ -12107,7 +12127,7 @@ def submit_pulse_question_suggestion(payload: PulseQuestionSuggestion):
     if can_submit_another:
         success_message = (
             "Your Pulse is lined up for tomorrow. "
-            "Open Pulse to collect your EXP, and members can answer it from the next UK day."
+            "Members can answer it from the next UK day."
         )
     else:
         success_message = "Both of today’s Pulse questions are lined up for tomorrow."
@@ -12697,6 +12717,8 @@ def bot_schedule_reserved_pulse_question(
     if payload.get("reviewed_by") is not None:
         entry["reviewed_by"] = payload.get("reviewed_by")
     entry["reviewed_at"] = payload.get("reviewed_at") or now_iso()
+    # Keep the archive row in sync so member Archive can admit it once live.
+    archive_pulse_question_from_suggestion(entry)
     save_runtime_state()
     return {"status": "ok", "entry": pulse_question_suggestion_admin_payload(entry)}
 
@@ -12858,6 +12880,8 @@ def bot_update_pulse_question_suggestion(suggestion_id: int, payload: dict | Non
     elif entry.get("status") == "approved" and not entry.get("active_from_day_key"):
         apply_pulse_suggestion_schedule(entry, entry.get("schedule_mode"), approve=True)
         queue_pulse_question_review_notification(entry, "question_approved")
+    if (entry.get("status") or "").strip().lower() in {"approved", "reserved"}:
+        archive_pulse_question_from_suggestion(entry)
     save_runtime_state()
     return {"status": "ok", "entry": entry}
 

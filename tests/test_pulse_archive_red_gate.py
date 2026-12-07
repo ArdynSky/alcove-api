@@ -142,6 +142,61 @@ class PulseArchiveRedGateTests(unittest.TestCase):
         questions = self._payload().get("questions") or []
         self.assertFalse(any(q.get("pool") == "red" for q in questions))
 
+    def test_future_green_stays_hidden_until_live_day(self):
+        tomorrow = main.pulse_next_day_key()
+        main.archive_pulse_question_from_suggestion({
+            "id": 904,
+            "pool": "green",
+            "status": "approved",
+            "question": "What should wait until tomorrow to show in Archive?",
+            "category": "General",
+            "active_from_day_key": tomorrow,
+            "submitted_at": "2026-01-01T00:00:00+00:00",
+            "reviewed_at": "2026-01-01T00:00:00+00:00",
+            "user_id": 7,
+            "username": "admin",
+            "display_name": "Admin",
+            "source": "test",
+        })
+        self._archive_green(suggestion_id=905)
+        questions = self._payload().get("questions") or []
+        texts = [q.get("question") or "" for q in questions]
+        self.assertTrue(any("kind of day" in text for text in texts))
+        self.assertFalse(any("wait until tomorrow" in text for text in texts))
+        self.assertFalse(main.member_pulse_archive_entry_live({
+            "active_from_day_key": tomorrow,
+            "pool": "green",
+        }))
+        self.assertTrue(main.member_pulse_archive_entry_live({
+            "active_from_day_key": main.pulse_day_key(),
+            "pool": "green",
+        }))
+
+    def test_scheduling_reserved_question_refreshes_archive_live_day(self):
+        entry = main.create_admin_pulse_question(
+            "What reserved green question should appear after scheduling?",
+            pool="green",
+            schedule_mode="reserve",
+            source="test",
+            display_name="Admin",
+        )
+        suggestion_id = int(entry["id"])
+        self.assertFalse(bool((entry.get("active_from_day_key") or "").strip()))
+        # Reserved rows are archived with a null live day and must stay hidden.
+        questions = self._payload().get("questions") or []
+        self.assertFalse(any(q.get("suggestion_id") == suggestion_id for q in questions))
+
+        result = main.bot_schedule_reserved_pulse_question(
+            suggestion_id,
+            {"active_from_day_key": main.pulse_day_key()},
+            x_bot_sync_secret="test-admin-secret",
+        )
+        self.assertEqual(result.get("status"), "ok")
+        questions = self._payload().get("questions") or []
+        match = [q for q in questions if q.get("suggestion_id") == suggestion_id]
+        self.assertEqual(len(match), 1)
+        self.assertEqual(match[0].get("active_from_day_key"), main.pulse_day_key())
+
 
 if __name__ == "__main__":
     unittest.main()
