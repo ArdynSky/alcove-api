@@ -2895,6 +2895,7 @@ class SpotlightReviewUpdate(BaseModel):
 class FeatureFlagsUpdate(BaseModel):
     pages: dict[str, bool] | None = None
     wellbeing: dict[str, bool] | None = None
+    owner_tools: dict[str, bool] | None = None
     tester_usernames: list[str] | None = None
     admin_secret: str | None = None
 

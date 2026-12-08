@@ -42,9 +42,20 @@ class FeatureFlagTesterUsernamesTests(unittest.TestCase):
         self.assertTrue(payload["features"]["owner_tools"]["profile_tester_tools"])
         schema = payload["schema"]["owner_tools"]["items"]["profile_tester_tools"]
         self.assertEqual(schema["label"], "Show +50 EXP / Reset on @ardyn_sky Profile")
-        flags = main.load_feature_flags()
-        flags["owner_tools"]["profile_tester_tools"] = False
-        main.save_feature_flags(flags)
+
+    def test_owner_tools_flag_updates_through_feature_flags_endpoint(self):
+        from unittest import mock
+
+        with mock.patch.object(main, "BOT_SYNC_SECRET", "test-admin-secret"):
+            result = main.update_feature_flags(
+                main.FeatureFlagsUpdate(
+                    owner_tools={"profile_tester_tools": False},
+                    admin_secret="test-admin-secret",
+                ),
+                x_bot_sync_secret="test-admin-secret",
+            )
+        self.assertEqual(result["status"], "ok")
+        self.assertFalse(result["features"]["owner_tools"]["profile_tester_tools"])
         self.assertFalse(main.get_feature_flags()["features"]["owner_tools"]["profile_tester_tools"])
 
     def test_reward_catalog_rejects_retired_effect_items(self):
