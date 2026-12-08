@@ -36,6 +36,17 @@ class FeatureFlagTesterUsernamesTests(unittest.TestCase):
         self.assertEqual(payload["tester_usernames"], ["tester_one"])
         self.assertIn("pages", payload["features"])
 
+    def test_owner_tools_profile_tester_flag_defaults_on(self):
+        payload = main.get_feature_flags()
+        self.assertIn("owner_tools", payload["features"])
+        self.assertTrue(payload["features"]["owner_tools"]["profile_tester_tools"])
+        schema = payload["schema"]["owner_tools"]["items"]["profile_tester_tools"]
+        self.assertEqual(schema["label"], "Show +50 EXP / Reset on @ardyn_sky Profile")
+        flags = main.load_feature_flags()
+        flags["owner_tools"]["profile_tester_tools"] = False
+        main.save_feature_flags(flags)
+        self.assertFalse(main.get_feature_flags()["features"]["owner_tools"]["profile_tester_tools"])
+
     def test_reward_catalog_rejects_retired_effect_items(self):
         self.assertIsNone(
             main._normalize_reward_pack_item({"type": "effect", "id": "shimmer"})
