@@ -2574,6 +2574,21 @@ FEATURE_FLAG_REGISTRY = {
             },
         },
     },
+    "owner_tools": {
+        "title": "Owner / filming tools",
+        "flags": {
+            "profile_tester_tools": {
+                "label": "Show +50 EXP / Reset on @ardyn_sky Profile",
+                "description": (
+                    "When off, the Profile page hides the +50 EXP and Reset buttons for "
+                    "@ardyn_sky so phone recordings look like a regular member. Use Feature "
+                    "Admin Tester progression tools instead to grant EXP or reset."
+                ),
+                "path": "profile.html",
+                "default": True,
+            },
+        },
+    },
 }
 
 DEFAULT_FEATURE_FLAGS = {
@@ -2880,6 +2895,7 @@ class SpotlightReviewUpdate(BaseModel):
 class FeatureFlagsUpdate(BaseModel):
     pages: dict[str, bool] | None = None
     wellbeing: dict[str, bool] | None = None
+    owner_tools: dict[str, bool] | None = None
     tester_usernames: list[str] | None = None
     admin_secret: str | None = None
 
